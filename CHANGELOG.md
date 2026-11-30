@@ -3,6 +3,18 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的格式,
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.4.2] - 2026-11-30
+
+### 修复
+- **「接受新指纹」不生效、每次连接都弹窗**:`HostKeyVerifier::verify` 在
+  `check_known_hosts_path` 返回 `KeyChanged` 的分支里**无条件 `return Err(UnknownKey)`**,
+  提前跳过了后面依据 `TrustDecision` 写盘的逻辑。结果用户点「接受新指纹并连接」后,
+  新指纹**从未写入** `known_hosts`,下次连接仍判为变更 → 弹窗反复出现。
+  现改为:该分支先判断本轮是否已带 `TrustChanged` 且指纹与当前密钥一致,一致则
+  `remove_host_entries()` 移除旧记录、`learn()` 写入新密钥再返回成功;并补一条端到端
+  回归单测 `accepting_changed_fingerprint_persists_new_key`(无决策→Changed 并拦截、
+  接受后写入文件、再次连接直接信任)。
+
 ## [0.4.1] - 2026-10-27
 
 一个小版本:SFTP 右键一键打包 + 文件多选,并把 CI 的依赖审计从「一直红」修到全绿。

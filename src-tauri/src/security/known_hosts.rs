@@ -104,10 +104,21 @@ impl HostKeyVerifier {
     }
 
     pub async fn verify(&mut self, key: &PublicKey) -> Result<bool, russh::Error> {
+        let current = Self::fingerprint_of(key);
         match check_known_hosts_path(&self.host, self.port, key, &self.path) {
             Ok(true) => return Ok(true),
             Ok(false) => {}
             Err(russh::keys::Error::KeyChanged { .. }) => {
+                // 指纹变更。若用户在本轮已明确接受“新指纹”(TrustChanged 且与当前密钥一致),
+                // 必须先移除旧记录并写入新密钥再返回成功 —— 否则本分支会无条件返回
+                // Err(UnknownKey),导致“接受新指纹并连接”永远写不进 known_hosts,弹窗每次复现。
+                if let Some(TrustDecision::TrustChanged { fingerprint }) = self.decision.clone() {
+                    if fingerprint == current {
+                        self.remove_host_entries()?;
+                        self.learn(key)?;
+                        return Ok(true);
+                    }
+                }
                 let previous = self.recorded_fingerprint();
                 self.record_observation(HostKeyStatus::Changed, key, previous);
                 return Err(russh::Error::UnknownKey);
@@ -115,7 +126,6 @@ impl HostKeyVerifier {
             Err(_) => {}
         }
 
-        let current = Self::fingerprint_of(key);
         match self.decision.clone() {
             Some(TrustDecision::TrustNew { fingerprint })
                 if fingerprint == current && self.recorded_fingerprint().is_none() =>
@@ -222,9 +232,68 @@ pub fn known_hosts_path(config_dir: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    // 固定的 ed25519 公钥(仅测试用,无对应私钥敏感信息)
+    const OLD_PUB: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKDyj8Q/QECABGnRXnseU2/4vTh8MMbFW2me3oKyczE7";
+    const NEW_PUB: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH3s1qugq5exEHGq+Lsuo7TgmJZaUsc+LUUbzz4wgF0g";
+
     #[test]
     fn known_hosts_path_lives_in_config_dir() {
         let p = known_hosts_path(Path::new("C:/cfg"));
         assert!(p.ends_with("known_hosts"));
+    }
+
+    /// 回归:用户点「接受新指纹并连接」后,新指纹必须真正写入 known_hosts,
+    /// 否则下次连接仍判为“变更”,弹窗每次复现。
+    #[tokio::test]
+    async fn accepting_changed_fingerprint_persists_new_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts");
+        let host = "example.test".to_string();
+        let port = 2222u16;
+
+        let old_key = PublicKey::from_openssh(OLD_PUB).unwrap();
+        let new_key = PublicKey::from_openssh(NEW_PUB).unwrap();
+
+        // 预置历史记录(旧指纹)
+        learn_known_hosts_path(&host, port, &old_key, &path).unwrap();
+        assert!(check_known_hosts_path(&host, port, &old_key, &path).unwrap());
+        assert!(matches!(
+            check_known_hosts_path(&host, port, &new_key, &path),
+            Err(russh::keys::Error::KeyChanged { .. })
+        ));
+
+        // 1) 无用户决策 → 记录为 Changed 并返回 Err(触发弹窗)
+        let mut no_decision = HostKeyVerifier::new(path.clone(), host.clone(), port, None);
+        let obs = no_decision.observation();
+        assert!(no_decision.verify(&new_key).await.is_err());
+        assert_eq!(
+            obs.lock().await.as_ref().unwrap().status,
+            HostKeyStatus::Changed
+        );
+
+        // 2) 用户接受新指纹 → 必须返回 Ok 且把新指纹写入文件
+        let new_fp = new_key.fingerprint(HashAlg::Sha256).to_string();
+        let mut accept = HostKeyVerifier::new(
+            path.clone(),
+            host.clone(),
+            port,
+            Some(TrustDecision::TrustChanged {
+                fingerprint: new_fp,
+            }),
+        );
+        assert!(accept.verify(&new_key).await.unwrap());
+
+        // 文件已经更新:新密钥可信任,旧密钥记录被移除
+        assert!(check_known_hosts_path(&host, port, &new_key, &path).unwrap());
+        assert!(!matches!(
+            check_known_hosts_path(&host, port, &old_key, &path),
+            Ok(true)
+        ));
+
+        // 3) 之后再连接(无决策)应直接信任,不再弹窗
+        let mut later = HostKeyVerifier::new(path.clone(), host.clone(), port, None);
+        assert!(later.verify(&new_key).await.unwrap());
     }
 }
